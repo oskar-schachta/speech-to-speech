@@ -95,6 +95,8 @@ class BaseHandler(Generic[InT, OutT]):
             audio = cast(bytes | np.ndarray, output)
             return AudioOutput(
                 audio=audio,
+                turn_id=getattr(source_input, "turn_id", None),
+                turn_revision=getattr(source_input, "turn_revision", None),
                 cancel_generation=cancel_generation,
                 response_key=response_key,
                 cleanup_only=cleanup_only,

@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -8,7 +9,7 @@ from threading import Event as ThreadingEvent
 from typing import Any, Callable, TypeVar
 
 import numpy as np
-from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from openai.types.realtime import (
     ConversationItemCreateEvent,
     ConversationItemTruncateEvent,
@@ -20,6 +21,7 @@ from openai.types.realtime import (
     SessionUpdateEvent,
 )
 
+from speech_to_speech.api.openai_realtime.diagnostics import DiagnosticsRecorder
 from speech_to_speech.api.openai_realtime.llm_proxy import LLMProxyConfig, mount_llm_proxy
 from speech_to_speech.api.openai_realtime.pipeline_unit import PipelineUnit, SessionState
 from speech_to_speech.api.openai_realtime.service import (
@@ -496,13 +498,19 @@ def create_app(
     pool: list[PipelineUnit],
     stop_event: ThreadingEvent,
     llm_proxy_config: LLMProxyConfig | None = None,
+    diagnostics: DiagnosticsRecorder | None = None,
+    diagnostics_token: str | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # One send loop per pipeline unit; each polls its own queues and forwards
         # to the websocket currently attached via unit.session.
+        if diagnostics is not None:
+            diagnostics.record("info", "gateway", "gateway.started", "Realtime gateway started")
         send_tasks = [asyncio.create_task(_send_loop_for(unit)) for unit in pool]
         yield
+        if diagnostics is not None:
+            diagnostics.record("info", "gateway", "gateway.stopping", "Realtime gateway is stopping")
         for task in send_tasks:
             task.cancel()
         for task in send_tasks:
@@ -521,6 +529,16 @@ def create_app(
     app = FastAPI(lifespan=lifespan)
 
     llm_proxy_usage = mount_llm_proxy(app, llm_proxy_config)
+
+    @app.get("/v1/diagnostics")
+    async def diagnostics_endpoint(request: Request, after_id: int = 0, limit: int = 200) -> dict[str, Any]:
+        if diagnostics is None or not diagnostics_token:
+            raise HTTPException(status_code=404, detail="diagnostics unavailable")
+        authorization = request.headers.get("authorization", "")
+        scheme, _, supplied_token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(supplied_token, diagnostics_token):
+            raise HTTPException(status_code=401, detail="invalid diagnostics token")
+        return diagnostics.snapshot(after_id=after_id, limit=limit)
 
     def _claim_unit(transport: SessionTransport | None) -> PipelineUnit | None:
         """Atomically (between asyncio yield points) reserve the first idle unit.
@@ -546,6 +564,14 @@ def create_app(
         unit = _claim_unit(transport)
         if unit is None:
             logger.warning(f"Rejected connection: all {len(pool)} pipeline slots in use")
+            if diagnostics is not None:
+                diagnostics.record(
+                    "warning",
+                    "connection",
+                    "connection.rejected",
+                    "Realtime connection rejected because the pool is full",
+                    metadata={"pool_size": len(pool)},
+                )
             # Stateless error event — rejection is not chargeable to any unit's usage metrics.
             await send_ws_event(
                 ws,
@@ -567,6 +593,14 @@ def create_app(
             session_id = unit.service.register()
             unit.session.session_id = session_id
             logger.info(f"Client connected to pipeline {unit.index} (session {session_id})")
+            if diagnostics is not None:
+                diagnostics.record(
+                    "info",
+                    "connection",
+                    "connection.opened",
+                    "Realtime client connected",
+                    pipeline=unit.index,
+                )
 
             # Defensive: drain edge queues and reset events so stale data from a
             # previous session that survived SESSION_END propagation doesn't leak.
@@ -586,7 +620,24 @@ def create_app(
             logger.info(f"Client {session_id} disconnected from pipeline {unit.index}")
         except Exception as e:
             logger.error(f"Client {session_id} on pipeline {unit.index} error: {type(e).__name__}: {e}", exc_info=True)
+            if diagnostics is not None:
+                diagnostics.record(
+                    "error",
+                    "connection",
+                    "connection.failed",
+                    "Realtime client connection failed",
+                    pipeline=unit.index,
+                    metadata={"error_type": type(e).__name__},
+                )
         finally:
+            if diagnostics is not None:
+                diagnostics.record(
+                    "info",
+                    "connection",
+                    "connection.closed",
+                    "Realtime client disconnected",
+                    pipeline=unit.index,
+                )
             # Hold the session reference: the send loop's snapshot will still resolve
             # to this object until we clear unit.session, so any handler output that
             # arrives during the drain window is sent to the now-closed ws (silently
@@ -852,6 +903,8 @@ def create_app(
                         text_msg = None
                     if text_msg is None:
                         raise Empty
+                    if diagnostics is not None and isinstance(text_msg, PipelineEvent):
+                        diagnostics.record_pipeline_event(text_msg, unit.index)
                     if isinstance(text_msg, AssistantToolCallReadyEvent):
                         generation = text_msg.cancel_generation
                         response_key = text_msg.response_key
@@ -937,6 +990,8 @@ def create_app(
                         continue
 
                     if isinstance(audio_chunk, _RESPONSE_PIPELINE_EVENTS):
+                        if diagnostics is not None:
+                            diagnostics.record_pipeline_event(audio_chunk, unit.index)
                         generation = getattr(audio_chunk, "cancel_generation", None)
                         response_key = _response_event_key(audio_chunk)
                         if _generation_is_discardable(unit, generation):
@@ -954,6 +1009,8 @@ def create_app(
                         break
 
                     if _is_audio_done(audio_chunk):
+                        if diagnostics is not None:
+                            diagnostics.record_response_done(audio_chunk, unit.index)
                         audio_generation = _audio_generation(audio_chunk)
                         response_key = _audio_response_key(audio_chunk)
                         if _audio_cleanup_only(audio_chunk):
@@ -1029,6 +1086,7 @@ def create_app(
                         _discard_obsolete_response_key(unit, session_id, response_key)
                         continue
 
+                    diagnostic_audio_event = audio_chunk
                     audio_chunk = _to_audio_bytes(audio_chunk)
 
                     audio_batch = bytearray(audio_chunk)
@@ -1065,6 +1123,8 @@ def create_app(
                         audio_batch.extend(next_audio)
 
                     if not unit.response_playing.is_set():
+                        if diagnostics is not None:
+                            diagnostics.record_first_audio(diagnostic_audio_event, unit.index)
                         unit.response_playing.set()
                         unit.should_listen.set()
 
@@ -1084,6 +1144,15 @@ def create_app(
                 break
             except Exception as e:
                 logger.error(f"Pipeline {unit.index} send loop error: {e}")
+                if diagnostics is not None:
+                    diagnostics.record(
+                        "error",
+                        "pipeline",
+                        "pipeline.send_loop_failed",
+                        "Pipeline send loop failed",
+                        pipeline=unit.index,
+                        metadata={"error_type": type(e).__name__},
+                    )
                 await asyncio.sleep(0.1)
 
     return app

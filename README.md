@@ -187,10 +187,42 @@ Select implementations with `--stt`, `--llm_backend`, and `--tts`. The CLI const
 | `serve` | Runs the pipeline server over OpenAI Realtime WebSocket and WebRTC. | You are building an app or device against the API. |
 | `talk --url <full-realtime-url>` | Runs the packaged microphone/speaker client. | You want to talk to an existing Realtime server. |
 | `local` | Composes `serve` and `talk` in-process over loopback. | You want to run the server and talk to it from one command. |
+| `manage` | Supervises a versioned Reachy Gemini gateway and exposes its protected management API. | Reachy should configure, restart, and diagnose a Mac-hosted gateway. |
 
 `serve` binds to `127.0.0.1` by default; pass `--host 0.0.0.0` explicitly for network exposure. `local` always binds to loopback and connects the same packaged client at `ws://127.0.0.1:<port>/v1/realtime`.
 
 The packaged client can opt in to local Python tools with `talk --tool-module <module>` or `local --tool-module <module>`. The module contract, programmatic API, and a Serper web-search example are documented in [Tool calling design](./src/speech_to_speech/api/openai_realtime/README.md#packaged-python-client-tools).
+
+### Managed Reachy Gemini gateway
+
+`manage` keeps a small control service running while it starts and supervises a separate `serve` child. The child is
+fixed to local Parakeet TDT, Gemini Chat Completions, and Gemini TTS; its versioned JSON configuration controls the
+models, voice, VAD timing, context size, and realtime port. A candidate configuration is accepted only against the
+current revision. The manager restarts the child, waits for readiness, and restores the previous revision if startup
+fails.
+
+```bash
+export GEMINI_API_KEY="..."
+export GATEWAY_MANAGEMENT_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+
+speech-to-speech manage \
+  --config "$HOME/Library/Application Support/reachy-mini-conversation/gateway-config.json" \
+  --state "$HOME/Library/Application Support/reachy-mini-conversation/gateway-state.json" \
+  --stdout-log "$HOME/Library/Logs/reachy-mini-gemini-gateway.out.log" \
+  --stderr-log "$HOME/Library/Logs/reachy-mini-gemini-gateway.err.log" \
+  --host 0.0.0.0 \
+  --port 8766
+```
+
+The management API requires `Authorization: Bearer <GATEWAY_MANAGEMENT_TOKEN>` except for `/healthz` and the
+one-time pairing exchange. Pairing codes are eight characters, expire after ten minutes, work once, and can only be
+issued through the authenticated loopback endpoint. Structured diagnostics contain lifecycle, component, timing, and
+error metadata but no transcripts. Raw log endpoints return only a bounded, redacted tail.
+
+The default managed child listens on port 8765 without application-level authentication, while management listens on
+8766 with bearer authentication. Both are intended only for a trusted LAN and must not be exposed to the Internet.
+The Reachy conversation app installs this command as a per-user macOS LaunchAgent and keeps the Gemini key and
+management token outside the plist and process arguments.
 
 ### Migrating from `--mode`
 

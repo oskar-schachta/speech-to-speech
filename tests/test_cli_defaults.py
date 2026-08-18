@@ -69,6 +69,13 @@ def test_server_defaults_to_loopback():
     assert RealtimeServerArguments().host == "127.0.0.1"
 
 
+def test_manage_command_keeps_manager_owned_arguments():
+    command, arguments = parse_command(["manage", "--config", "/tmp/gateway.json"])
+
+    assert command == "manage"
+    assert arguments == ["--config", "/tmp/gateway.json"]
+
+
 def test_mac_optimal_settings_flag_does_not_select_a_command():
     args = parse_arguments(["--mac-optimal-settings"])
 

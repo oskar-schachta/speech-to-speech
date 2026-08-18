@@ -1,9 +1,11 @@
 import logging
+import os
 import threading
 from threading import Event
 
 import uvicorn
 
+from speech_to_speech.api.openai_realtime.diagnostics import DiagnosticsRecorder
 from speech_to_speech.api.openai_realtime.llm_proxy import LLMProxyConfig
 from speech_to_speech.api.openai_realtime.pipeline_unit import PipelineUnit
 from speech_to_speech.api.openai_realtime.websocket_router import create_app
@@ -38,7 +40,15 @@ class RealtimeServer:
 
     def run(self) -> None:
         """Start the FastAPI/uvicorn server (called from a ThreadManager thread)."""
-        app = create_app(pool=self.pool, stop_event=self.stop_event, llm_proxy_config=self.llm_proxy_config)
+        diagnostics_token = os.getenv("SPEECH_TO_SPEECH_DIAGNOSTICS_TOKEN")
+        diagnostics = DiagnosticsRecorder() if diagnostics_token else None
+        app = create_app(
+            pool=self.pool,
+            stop_event=self.stop_event,
+            llm_proxy_config=self.llm_proxy_config,
+            diagnostics=diagnostics,
+            diagnostics_token=diagnostics_token,
+        )
 
         logger.info(
             f"OpenAI Realtime API starting on ws://{self.host}:{self.port}/v1/realtime (pool size {len(self.pool)})"

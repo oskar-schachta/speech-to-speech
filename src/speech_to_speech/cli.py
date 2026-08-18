@@ -11,7 +11,7 @@ from speech_to_speech.api.openai_realtime.audio_client import (
     run_realtime_audio_client,
 )
 
-Command = Literal["serve", "talk", "local"]
+Command = Literal["serve", "talk", "local", "manage"]
 
 _LEGACY_MODE_COMMANDS: dict[str, Command] = {
     "realtime": "serve",
@@ -28,6 +28,7 @@ def _command_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("serve", add_help=False, help="Run the Realtime pipeline server.")
     subparsers.add_parser("talk", add_help=False, help="Connect microphone and speakers to a Realtime URL.")
     subparsers.add_parser("local", add_help=False, help="Run the server and audio client together over loopback.")
+    subparsers.add_parser("manage", add_help=False, help="Supervise a managed Reachy Mini gateway.")
     return parser
 
 
@@ -66,11 +67,11 @@ def parse_command(argv: Sequence[str] | None = None) -> tuple[Command, list[str]
     command_args = list(sys.argv[1:] if argv is None else argv)
     parser = _command_parser()
     if not command_args:
-        parser.error("a command is required: serve, talk, or local")
+        parser.error("a command is required: serve, talk, local, or manage")
     if command_args[0] in {"-h", "--help"}:
         parser.print_help()
         raise SystemExit(0)
-    if command_args[0] not in {"serve", "talk", "local"}:
+    if command_args[0] not in {"serve", "talk", "local", "manage"}:
         legacy_mode, remaining = _extract_legacy_mode(command_args, parser)
         if legacy_mode is not None:
             legacy_command = _LEGACY_MODE_COMMANDS.get(legacy_mode)
@@ -86,8 +87,8 @@ def parse_command(argv: Sequence[str] | None = None) -> tuple[Command, list[str]
             )
             return legacy_command, remaining
     command = command_args[0]
-    if command not in {"serve", "talk", "local"}:
-        parser.error(f"unknown command {command!r}; choose serve, talk, or local")
+    if command not in {"serve", "talk", "local", "manage"}:
+        parser.error(f"unknown command {command!r}; choose serve, talk, local, or manage")
     return command, command_args[1:]  # type: ignore[return-value]
 
 
@@ -170,6 +171,11 @@ def main() -> None:
     command, command_args = parse_command()
     if command == "talk":
         run_realtime_audio_client(parse_talk_arguments(command_args))
+        return
+    if command == "manage":
+        from speech_to_speech.gateway_manager import run_manager
+
+        run_manager(command_args)
         return
 
     from speech_to_speech.s2s_pipeline import run_pipeline_command

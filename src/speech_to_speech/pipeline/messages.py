@@ -208,6 +208,8 @@ class AudioOutput(PipelineMessage):
 
     tag: Literal["audio_output"] = "audio_output"
     audio: bytes | np.ndarray
+    turn_id: str | None = None
+    turn_revision: int | None = None
     cancel_generation: int | None = None
     response_key: str | None = Field(default=None, exclude=True, repr=False)
     cleanup_only: bool = False
