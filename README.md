@@ -204,6 +204,8 @@ fails.
 ```bash
 export GEMINI_API_KEY="..."
 export GATEWAY_MANAGEMENT_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+# Optional, only when Hermes delegation is enabled in gateway-config.json:
+export HERMES_API_KEY="..."
 
 speech-to-speech manage \
   --config "$HOME/Library/Application Support/reachy-mini-conversation/gateway-config.json" \
@@ -218,6 +220,13 @@ The management API requires `Authorization: Bearer <GATEWAY_MANAGEMENT_TOKEN>` e
 one-time pairing exchange. Pairing codes are eight characters, expire after ten minutes, work once, and can only be
 issued through the authenticated loopback endpoint. Structured diagnostics contain lifecycle, component, timing, and
 error metadata but no transcripts. Raw log endpoints return only a bounded, redacted tail.
+
+The additive `hermes` configuration can route authenticated, text-only delegated tasks to a separately managed
+Hermes API server. The manager exposes `POST /v1/management/hermes/delegate`, keeps `HERMES_API_KEY` out of the
+versioned JSON and browser responses, forwards a per-application Hermes session ID, and returns only the final answer.
+Hermes-only configuration changes do not restart the supervised voice child. The integration uses synchronous Chat
+Completions and does not implement durable runs or approval handling, so the Hermes host must use a safe,
+non-interactive tool policy.
 
 The default managed child listens on port 8765 without application-level authentication, while management listens on
 8766 with bearer authentication. Both are intended only for a trusted LAN and must not be exposed to the Internet.

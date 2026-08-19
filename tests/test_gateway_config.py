@@ -3,7 +3,7 @@ import stat
 import pytest
 from pydantic import ValidationError
 
-from speech_to_speech.gateway_config import GatewayConfigV1, load_gateway_config, write_gateway_config
+from speech_to_speech.gateway_config import GatewayConfigV1, HermesConfig, load_gateway_config, write_gateway_config
 
 
 def test_default_gateway_config_reproduces_gemini_pipeline() -> None:
@@ -26,6 +26,37 @@ def test_gateway_config_rejects_unknown_fields_and_management_port() -> None:
         GatewayConfigV1.model_validate({"unknown": True})
     with pytest.raises(ValidationError, match="management port"):
         GatewayConfigV1(realtime_port=8766)
+
+
+@pytest.mark.parametrize(
+    "api_base_url",
+    [
+        "ftp://127.0.0.1:8642",
+        "http://user:secret@127.0.0.1:8642",
+        "http://127.0.0.1:8642?token=secret",
+        "http://127.0.0.1:8642/p/../admin",
+        "http://127.0.0.1:99999",
+    ],
+)
+def test_hermes_config_rejects_unsafe_api_base_urls(api_base_url: str) -> None:
+    with pytest.raises(ValidationError):
+        HermesConfig(api_base_url=api_base_url)
+
+
+def test_hermes_config_is_optional_and_does_not_change_voice_arguments() -> None:
+    default = GatewayConfigV1()
+    enabled = GatewayConfigV1(
+        hermes=HermesConfig(
+            enabled=True,
+            api_base_url="https://hermes.internal/p/reachy/",
+            model="reachy-agent",
+            timeout_s=45,
+        )
+    )
+
+    assert default.hermes.enabled is False
+    assert enabled.hermes.api_base_url == "https://hermes.internal/p/reachy"
+    assert enabled.command_arguments() == default.command_arguments()
 
 
 def test_gateway_config_round_trip_is_atomic_and_owner_only(tmp_path) -> None:
@@ -52,3 +83,8 @@ def test_gateway_capabilities_expose_supported_voice_catalog() -> None:
     assert len(capabilities["voices"]) == 30
     assert "Kore" in capabilities["voices"]
     assert capabilities["providers"] == {"stt": "parakeet-tdt", "llm": "gemini", "tts": "gemini"}
+    assert capabilities["hermes"] == {
+        "supported": True,
+        "execution_mode": "interactive",
+        "max_timeout_s": 300,
+    }

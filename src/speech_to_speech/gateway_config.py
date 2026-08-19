@@ -5,6 +5,7 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -78,6 +79,34 @@ class SpeechSynthesisConfig(BaseModel):
             raise ValueError(f"unsupported Gemini voice: {value}") from exc
 
 
+class HermesConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    api_base_url: str = "http://127.0.0.1:8642"
+    model: str = "hermes-agent"
+    timeout_s: float = Field(default=120.0, ge=5.0, le=300.0)
+
+    _normalize_model = field_validator("model", mode="before")(_validated_identifier)
+
+    @field_validator("api_base_url")
+    @classmethod
+    def validate_api_base_url(cls, value: str) -> str:
+        normalized = value.strip().rstrip("/")
+        parsed = urlsplit(normalized)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("Hermes API base URL must use http or https")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("Hermes API base URL contains unsupported components")
+        try:
+            parsed.port
+        except ValueError as exc:
+            raise ValueError("Hermes API base URL has an invalid port") from exc
+        if ".." in unquote(parsed.path).split("/"):
+            raise ValueError("Hermes API base URL must not contain parent path segments")
+        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", ""))
+
+
 class GatewayConfigV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -88,6 +117,7 @@ class GatewayConfigV1(BaseModel):
     turn_detection: TurnDetectionConfig = Field(default_factory=TurnDetectionConfig)
     language_model: LanguageModelConfig = Field(default_factory=LanguageModelConfig)
     speech_synthesis: SpeechSynthesisConfig = Field(default_factory=SpeechSynthesisConfig)
+    hermes: HermesConfig = Field(default_factory=HermesConfig)
 
     @model_validator(mode="after")
     def validate_ports(self) -> "GatewayConfigV1":
@@ -172,6 +202,11 @@ class GatewayConfigV1(BaseModel):
             "voices": list(GEMINI_TTS_VOICES),
             "reasoning_efforts": ["minimal", "low", "medium", "high"],
             "management_port": 8766,
+            "hermes": {
+                "supported": True,
+                "execution_mode": "interactive",
+                "max_timeout_s": 300,
+            },
         }
 
 

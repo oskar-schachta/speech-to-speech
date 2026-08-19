@@ -36,10 +36,13 @@ MANAGEMENT_API_VERSION = 1
 PAIRING_TTL_S = 600
 PAIRING_MAX_ATTEMPTS = 5
 STARTUP_TIMEOUT_S = 300.0
+HERMES_HEALTH_CACHE_S = 10.0
+HERMES_MAX_TASK_LENGTH = 12_000
+HERMES_MAX_ANSWER_LENGTH = 32_000
 _SECRET_PATTERNS = (
     re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
     re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s]+"),
-    re.compile(r"(?i)((?:GEMINI|OPENAI)_API_KEY\s*[:=]\s*)[^\s]+"),
+    re.compile(r"(?i)((?:GEMINI|HERMES|OPENAI)_API_KEY\s*[:=]\s*)[^\s]+"),
     re.compile(r"(?i)(GATEWAY_MANAGEMENT_TOKEN\s*[:=]\s*)[^\s]+"),
 )
 
@@ -84,6 +87,13 @@ class PairRequestV1(BaseModel):
 
     code: str = Field(min_length=1, max_length=32)
     client_name: str = Field(default="reachy-mini", max_length=80)
+
+
+class HermesDelegateRequestV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task: str = Field(min_length=1, max_length=HERMES_MAX_TASK_LENGTH)
+    session_id: str = Field(pattern=r"^[0-9a-f]{32}$")
 
 
 def _load_state(path: Path) -> ManagerStateV1:
@@ -144,6 +154,7 @@ class GatewaySupervisor:
         stderr_log: Path,
         management_token: str,
         startup_timeout_s: float = STARTUP_TIMEOUT_S,
+        hermes_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.config_path = config_path
         self.state_path = state_path
@@ -167,6 +178,9 @@ class GatewaySupervisor:
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._intentional_stop = False
         self._config_apply_pending = False
+        self._hermes_transport = hermes_transport
+        self._hermes_status_cache: tuple[float, dict[str, Any]] | None = None
+        self._active_hermes_sessions: set[str] = set()
         self.diagnostics = DiagnosticsRecorder()
 
     async def start_background(self) -> None:
@@ -263,10 +277,17 @@ class GatewaySupervisor:
             try:
                 async with self._lock:
                     previous = self.config
-                    self.persisted_state.desired_state = "running"
+                    voice_config_changed = previous.model_dump(
+                        mode="json", exclude={"revision", "hermes"}
+                    ) != candidate.model_dump(mode="json", exclude={"revision", "hermes"})
+                    if voice_config_changed:
+                        self.persisted_state.desired_state = "running"
                     write_gateway_config(self.config_path, candidate)
                     self.config = candidate
+                    self._hermes_status_cache = None
                     _write_state(self.state_path, self.persisted_state)
+                    if not voice_config_changed:
+                        return "Configuration saved without restarting the voice gateway."
                     try:
                         await self._stop_process()
                         await self._start_process(candidate)
@@ -444,10 +465,198 @@ class GatewaySupervisor:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="unknown operation") from exc
 
+    async def hermes_status(self) -> dict[str, Any]:
+        config = self.config.hermes
+        key_configured = bool(os.getenv("HERMES_API_KEY", "").strip())
+        status: dict[str, Any] = {
+            "enabled": config.enabled,
+            "key_configured": key_configured,
+            "state": "disabled",
+        }
+        if not config.enabled:
+            return status
+        if not key_configured:
+            status["state"] = "missing_key"
+            return status
+
+        now = time.monotonic()
+        cached = self._hermes_status_cache
+        if cached is not None and now - cached[0] < HERMES_HEALTH_CACHE_S:
+            return dict(cached[1])
+
+        headers = {"Authorization": f"Bearer {os.environ['HERMES_API_KEY'].strip()}"}
+        try:
+            async with httpx.AsyncClient(
+                timeout=2.0,
+                follow_redirects=False,
+                transport=self._hermes_transport,
+            ) as client:
+                response = await client.get(f"{config.api_base_url}/health", headers=headers)
+            status["state"] = "available" if response.status_code == 200 else "unavailable"
+        except httpx.HTTPError as exc:
+            status["state"] = "unavailable"
+            self.diagnostics.record(
+                "warning",
+                "hermes",
+                "hermes.health_unavailable",
+                "Hermes health check could not reach the API server",
+                metadata={"error_type": type(exc).__name__},
+            )
+        self._hermes_status_cache = (now, dict(status))
+        return status
+
+    async def delegate_to_hermes(self, request: HermesDelegateRequestV1) -> dict[str, Any]:
+        config = self.config.hermes
+        if not config.enabled:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "hermes_disabled", "message": "Hermes delegation is disabled."},
+            )
+        api_key = os.getenv("HERMES_API_KEY", "").strip()
+        if not api_key:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "hermes_not_configured", "message": "HERMES_API_KEY is not configured."},
+            )
+        task = request.task.strip()
+        if not task:
+            raise HTTPException(status_code=422, detail="task must contain non-whitespace characters")
+        if request.session_id in self._active_hermes_sessions:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "hermes_busy", "message": "Hermes is already handling a task for this session."},
+            )
+
+        self._active_hermes_sessions.add(request.session_id)
+        started_at = time.monotonic()
+        try:
+            try:
+                async with httpx.AsyncClient(
+                    timeout=config.timeout_s,
+                    follow_redirects=False,
+                    transport=self._hermes_transport,
+                ) as client:
+                    response = await client.post(
+                        f"{config.api_base_url}/v1/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {api_key}",
+                            "X-Hermes-Session-Id": request.session_id,
+                        },
+                        json={
+                            "model": config.model,
+                            "stream": False,
+                            "messages": [
+                                {
+                                    "role": "system",
+                                    "content": (
+                                        "Act as a delegated agent for a voice assistant. Complete the task using the "
+                                        "tools configured on this Hermes host, then return a self-contained answer for "
+                                        "the parent assistant. Do not attempt to control the Reachy robot."
+                                    ),
+                                },
+                                {"role": "user", "content": task},
+                            ],
+                        },
+                    )
+            except httpx.TimeoutException as exc:
+                self.diagnostics.record(
+                    "warning",
+                    "hermes",
+                    "hermes.timeout",
+                    "Hermes delegation timed out",
+                    metadata={"duration_s": round(time.monotonic() - started_at, 2)},
+                )
+                raise HTTPException(
+                    status_code=504,
+                    detail={"code": "hermes_timeout", "message": "Hermes did not finish the task in time."},
+                ) from exc
+            except httpx.HTTPError as exc:
+                self.diagnostics.record(
+                    "warning",
+                    "hermes",
+                    "hermes.unreachable",
+                    "Hermes delegation could not reach the API server",
+                    metadata={"error_type": type(exc).__name__},
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail={"code": "hermes_unreachable", "message": "The Hermes API server is unavailable."},
+                ) from exc
+
+            if response.status_code in {401, 403}:
+                self.diagnostics.record(
+                    "warning",
+                    "hermes",
+                    "hermes.unauthorized",
+                    "Hermes rejected the configured API key",
+                    metadata={"status_code": response.status_code},
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail={"code": "hermes_unauthorized", "message": "Hermes rejected the configured API key."},
+                )
+            if response.status_code == 429:
+                self.diagnostics.record(
+                    "warning",
+                    "hermes",
+                    "hermes.busy",
+                    "Hermes rejected the task because its run capacity is full",
+                )
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "hermes_busy", "message": "Hermes is busy with another task."},
+                )
+            if response.status_code >= 400:
+                self.diagnostics.record(
+                    "warning",
+                    "hermes",
+                    "hermes.upstream_error",
+                    "Hermes could not complete the delegated task",
+                    metadata={"status_code": response.status_code},
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail={"code": "hermes_unreachable", "message": "Hermes could not complete the task."},
+                )
+            try:
+                payload = response.json()
+                answer = payload["choices"][0]["message"]["content"]
+                if not isinstance(answer, str) or not answer.strip():
+                    raise ValueError("missing answer")
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                self.diagnostics.record(
+                    "warning",
+                    "hermes",
+                    "hermes.invalid_response",
+                    "Hermes returned an invalid response",
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail={"code": "hermes_invalid_response", "message": "Hermes returned an invalid response."},
+                ) from exc
+
+            self.diagnostics.record(
+                "info",
+                "hermes",
+                "hermes.completed",
+                "Hermes delegation completed",
+                metadata={"duration_s": round(time.monotonic() - started_at, 2)},
+            )
+            return {
+                "api_version": MANAGEMENT_API_VERSION,
+                "answer": answer.strip()[:HERMES_MAX_ANSWER_LENGTH],
+                "session_id": request.session_id,
+            }
+        finally:
+            self._active_hermes_sessions.discard(request.session_id)
+
     async def status(self) -> dict[str, Any]:
         process = self.process
-        pool = await self._gateway_json("/v1/pool")
-        usage = await self._gateway_json("/v1/usage")
+        pool, usage, hermes = await asyncio.gather(
+            self._gateway_json("/v1/pool"),
+            self._gateway_json("/v1/usage"),
+            self.hermes_status(),
+        )
         return {
             "api_version": MANAGEMENT_API_VERSION,
             "state": self.process_state,
@@ -464,6 +673,7 @@ class GatewaySupervisor:
             "config_revision": self.config.revision,
             "realtime_port": self.config.realtime_port,
             "gemini_key_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+            "hermes": hermes,
             "pool": pool,
             "usage": usage,
         }
@@ -565,6 +775,11 @@ def create_management_app(supervisor: GatewaySupervisor) -> FastAPI:
     async def apply_config(request: Request, payload: ConfigApplyRequestV1) -> dict[str, Any]:
         require_auth(request)
         return supervisor.apply_config(payload).model_dump(mode="json")
+
+    @app.post("/v1/management/hermes/delegate")
+    async def delegate_to_hermes(request: Request, payload: HermesDelegateRequestV1) -> dict[str, Any]:
+        require_auth(request)
+        return await supervisor.delegate_to_hermes(payload)
 
     @app.post("/v1/management/service/{action}", status_code=202)
     async def service_action(request: Request, action: str) -> dict[str, Any]:
